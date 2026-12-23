@@ -1,0 +1,336 @@
+name: Build Titan v2.5.49 GOVERNOR ROUTING AAU APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build Android APK (full TITAN v2.5.49 source)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    env:
+      ANDROID_HOME: ${{ github.workspace }}/android-sdk
+      ANDROID_SDK_ROOT: ${{ github.workspace }}/android-sdk
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare TITAN source
+        run: |
+          set -e
+          DEST="app/src/main/python"
+          mkdir -p "$DEST"
+
+          ZIP=""
+          for c in TITAN_TTT_v2_5_49_GOVERNOR_ROUTING_ADAPTIVE_PAPER.zip TITAN_TTT*.zip TITAN*.zip titan*.zip; do
+            if [ -f "$c" ] && [ "$(wc -c < "$c")" -gt 50000 ]; then ZIP="$c"; break; fi
+          done
+          if [ -z "$ZIP" ]; then
+            for c in *.zip; do
+              [ -f "$c" ] || continue
+              if [ "$(wc -c < "$c")" -gt 50000 ]; then ZIP="$c"; break; fi
+            done
+          fi
+
+          if [ -n "$ZIP" ]; then
+            echo "Using ZIP: $ZIP ($(wc -c < "$ZIP") bytes)"
+            rm -rf /tmp/titan_src
+            mkdir -p /tmp/titan_src
+            unzip -oq "$ZIP" -d /tmp/titan_src
+
+            ROOT=""
+            if [ -d /tmp/titan_src/TITAN_FINAL/app ]; then
+              ROOT=/tmp/titan_src/TITAN_FINAL
+            elif [ -d /tmp/titan_src/titan/app ]; then
+              ROOT=/tmp/titan_src/titan
+            elif [ -d /tmp/titan_src/app ]; then
+              ROOT=/tmp/titan_src
+            else
+              ROOT=$(find /tmp/titan_src -type d -name app | head -1 | xargs -r dirname)
+            fi
+            test -n "$ROOT"
+            test -d "$ROOT/app"
+            echo "ROOT=$ROOT"
+
+            if [ -f "$DEST/android_main.py" ]; then
+              cp -f "$DEST/android_main.py" /tmp/android_main.py.bak
+            fi
+
+            rm -rf "$DEST/app" "$DEST/secret" "$DEST/run.py" "$DEST/requirements.txt" "$DEST/YYY" "$DEST/XXX" "$DEST/ZZZ" "$DEST/TTT" "$DEST/AAX" "$DEST/AAY" "$DEST/AAW" "$DEST/AAV" "$DEST/AAU" || true
+            cp -a "$ROOT/app" "$DEST/"
+            [ -d "$ROOT/secret" ] && cp -a "$ROOT/secret" "$DEST/" || mkdir -p "$DEST/secret"
+            [ -f "$ROOT/run.py" ] && cp -f "$ROOT/run.py" "$DEST/"
+            [ -f "$ROOT/requirements.txt" ] && cp -f "$ROOT/requirements.txt" "$DEST/"
+
+            if [ -f /tmp/android_main.py.bak ]; then
+              cp -f /tmp/android_main.py.bak "$DEST/android_main.py"
+            fi
+          else
+            echo "No ZIP — expecting source already under $DEST"
+          fi
+
+          python3 << 'PY'
+          from pathlib import Path
+          import re, ast
+
+          def soft_wrap_mkdir(src_text, needle):
+              result = []
+              for line in src_text.splitlines(keepends=True):
+                  stripped = line.lstrip()
+                  if needle in line and stripped.startswith(needle.split("(")[0]):
+                      ws = line[: len(line) - len(stripped)]
+                      result.append(f"{ws}try:\n")
+                      result.append(f"{ws}    {stripped}")
+                      if not result[-1].endswith("\n"):
+                          result[-1] += "\n"
+                      result.append(f"{ws}except OSError:\n")
+                      result.append(f"{ws}    pass\n")
+                  else:
+                      result.append(line)
+              return "".join(result)
+
+          cfg = Path("app/src/main/python/app/config.py")
+          if cfg.is_file():
+              t = cfg.read_text(encoding="utf-8", errors="replace")
+              # Unlock TTT hard-lock → AAU
+              t = t.replace('DATA_NAME = "TTT"', 'DATA_NAME = "AAU"')
+              t = t.replace("DATA_NAME = 'TTT'", "DATA_NAME = 'AAU'")
+              t = re.sub(
+                  r'if _TTT_PATH\.is_symlink\(\):\n\s+raise RuntimeError\([^\n]+\)\n',
+                  'if False and _TTT_PATH.is_symlink():\n    raise RuntimeError("disabled")\n',
+                  t,
+              )
+              t = re.sub(
+                  r'if DATA_DIR\.parent != _TTT_PARENT\.resolve\(\) or DATA_DIR\.name != DATA_NAME:\n\s+raise RuntimeError\([^\n]+\)\n',
+                  'if False:\n    raise RuntimeError("disabled")\n',
+                  t,
+              )
+              t = re.sub(
+                  r'^DATA_DIR\s*=\s*.+$',
+                  'DATA_DIR = Path(os.environ.get("TITAN_DATA") or "/storage/emulated/0/AAU")',
+                  t,
+                  count=1,
+                  flags=re.M,
+              )
+              t = re.sub(
+                  r'PORT\s*=\s*int\(os\.getenv\("TITAN_PORT",\s*"[0-9]+"\)\)',
+                  'PORT = int(os.getenv("TITAN_PORT", "9345"))',
+                  t,
+              )
+              t = re.sub(r'PORT\s*=\s*int\(os\.environ\.get\("TITAN_PORT"\)\s*or\s*"[0-9]+"\)',
+                         'PORT = int(os.environ.get("TITAN_PORT") or "9345")', t)
+              for p in ("18743", "8080", "8090", "8765", "8877", "8989", "9123"):
+                  t = re.sub(rf'PORT\s*=\s*{p}\b', 'PORT = 9345', t)
+              if "import os" not in t:
+                  t = "import os\n" + t
+              if "from pathlib import Path" not in t and "import pathlib" not in t:
+                  t = "from pathlib import Path\n" + t
+              t = soft_wrap_mkdir(t, "DATA_DIR.mkdir(parents=True, exist_ok=True)")
+              t = soft_wrap_mkdir(t, "SECRET_DIR.mkdir(parents=True, exist_ok=True)")
+              t = re.sub(
+                  r'^_migrate_legacy\(\)\s*$',
+                  'try:\n    _migrate_legacy()\nexcept Exception:\n    pass',
+                  t,
+                  flags=re.M,
+              )
+              cfg.write_text(t, encoding="utf-8")
+              try:
+                  ast.parse(t)
+                  print("patched config.py — AAU unlock + port 9345 OK")
+              except SyntaxError as e:
+                  print("FATAL: config.py still has syntax error:", e)
+                  raise SystemExit(1)
+
+          runpy = Path("app/src/main/python/run.py")
+          if runpy.is_file():
+              rt = runpy.read_text(encoding="utf-8", errors="replace")
+              rt2 = rt.replace('"/TTT"', '"/AAU"').replace("'/TTT'", "'/AAU'")
+              rt2 = rt2.replace(', "TTT")', ', "AAU")').replace(", 'TTT')", ", 'AAU')")
+              rt2 = rt2.replace('پوشه TTT', 'پوشه AAU')
+              if rt2 != rt:
+                  runpy.write_text(rt2, encoding="utf-8")
+                  print("patched run.py TTT→AAU")
+
+          init = Path("app/src/main/python/app/__init__.py")
+          if init.is_file():
+              it = init.read_text(encoding="utf-8", errors="replace")
+              if "_DATA.mkdir" in it:
+                  it2 = soft_wrap_mkdir(it, "_DATA.mkdir(parents=True, exist_ok=True)")
+                  if it2 != it:
+                      init.write_text(it2, encoding="utf-8")
+                      print("patched app/__init__.py soft mkdir")
+
+          st = Path("app/src/main/python/app/web/static")
+          print("static", st.is_dir(), "nfiles", len(list(st.rglob('*'))) if st.is_dir() else 0)
+          print("app.py", Path("app/src/main/python/app/web/app.py").is_file())
+          print("titan.css", (st / "css/titan.css").is_file() if st.is_dir() else False)
+          print("t-core.js", (st / "js/t-core.js").is_file() if st.is_dir() else False)
+          PY
+
+          echo "=== python tree ==="
+          find "$DEST" -type f | sort | head -80
+          test -f "$DEST/android_main.py"
+          test -f "$DEST/app/web/app.py"
+          test -f "$DEST/app/web/static/css/titan.css"
+          test -f "$DEST/app/web/static/js/t-core.js"
+          echo "SOURCE OK"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Android SDK packages
+        run: |
+          set -e
+          mkdir -p "$ANDROID_HOME/cmdline-tools"
+          curl -fsSL -o /tmp/cmdtools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+          unzip -q /tmp/cmdtools.zip -d "$ANDROID_HOME/cmdline-tools"
+          mv "$ANDROID_HOME/cmdline-tools/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
+          yes | sdkmanager --sdk_root="$ANDROID_HOME" --licenses >/dev/null 2>&1 || true
+
+          install_pkg() {
+            local pkg="$1"
+            local tries=0
+            while [ $tries -lt 4 ]; do
+              tries=$((tries+1))
+              echo "Installing $pkg (attempt $tries)..."
+              if sdkmanager --sdk_root="$ANDROID_HOME" --install "$pkg"; then
+                echo "OK: $pkg"
+                return 0
+              fi
+              echo "Retry $pkg after failure..."
+              sleep 5
+            done
+            echo "FAILED to install $pkg after 4 attempts"
+            return 1
+          }
+
+          install_pkg "platform-tools"
+          install_pkg "platforms;android-34"
+          install_pkg "build-tools;34.0.0"
+          install_pkg "ndk;26.1.10909125"
+
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          ls -la "$ANDROID_HOME" || true
+
+      - name: Create NEW AAU launcher icons (emerald routing node)
+        run: |
+          python3 - << 'PY'
+          from pathlib import Path
+          try:
+              from PIL import Image, ImageDraw, ImageFilter
+          except ImportError:
+              import subprocess, sys
+              subprocess.check_call([sys.executable, "-m", "pip", "install", "pillow", "-q"])
+              from PIL import Image, ImageDraw, ImageFilter
+
+          def aau_icon(size: int, transparent_bg: bool = False) -> Image.Image:
+              bg = (0, 0, 0, 0) if transparent_bg else (10, 18, 16, 255)
+              img = Image.new("RGBA", (size, size), bg)
+              glow = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+              gdraw = ImageDraw.Draw(glow)
+              m = size // 12
+              gdraw.ellipse([m, m, size - m, size - m], fill=(38, 166, 154, 90))
+              glow = glow.filter(ImageFilter.GaussianBlur(radius=max(5, size // 5)))
+              img = Image.alpha_composite(img, glow)
+              cx, cy = size // 2, size // 2
+              r = size // 3
+              diamond = [(cx, cy - r), (cx + r, cy), (cx, cy + r), (cx - r, cy)]
+              dg = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+              dgd = ImageDraw.Draw(dg)
+              dgd.polygon(diamond, fill=(0, 150, 136, 110))
+              dg = dg.filter(ImageFilter.GaussianBlur(radius=max(2, size // 18)))
+              img = Image.alpha_composite(img, dg)
+              draw = ImageDraw.Draw(img)
+              draw.polygon(diamond, outline=(178, 223, 219, 255), width=max(2, size // 26))
+              r2 = size // 6
+              diamond2 = [(cx, cy - r2), (cx + r2, cy), (cx, cy + r2), (cx - r2, cy)]
+              draw.polygon(diamond2, fill=(38, 166, 154, 200))
+              draw.line([(cx - r2, cy), (cx + r2, cy)], fill=(224, 242, 241, 255), width=max(2, size // 32))
+              return img
+
+          base = Path("app/src/main/res")
+          for dens, size in [("mdpi", 48), ("hdpi", 72), ("xhdpi", 96), ("xxhdpi", 144), ("xxxhdpi", 192)]:
+              d = base / f"mipmap-{dens}"
+              d.mkdir(parents=True, exist_ok=True)
+              aau_icon(size, transparent_bg=False).save(d / "ic_launcher.png")
+              aau_icon(size, transparent_bg=True).save(d / "ic_launcher_foreground.png")
+          print("AAU emerald-routing icons ok")
+          PY
+
+      - name: Gradle wrapper 8.7
+        run: |
+          set -e
+          curl -fsSL -o /tmp/gradle-8.7-bin.zip https://services.gradle.org/distributions/gradle-8.7-bin.zip
+          sudo unzip -qo /tmp/gradle-8.7-bin.zip -d /opt
+          /opt/gradle-8.7/bin/gradle wrapper --gradle-version 8.7
+          chmod +x gradlew
+          ./gradlew --version
+
+      - name: Build Debug APK
+        env:
+          GRADLE_OPTS: -Xmx4g -Dorg.gradle.daemon=false
+        run: |
+          set -o pipefail
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
+          ./gradlew clean assembleDebug --stacktrace --no-daemon 2>&1 | tee /tmp/gradle-build.log
+          tail -n 80 /tmp/gradle-build.log || true
+
+      - name: Prepare dist APK
+        if: success()
+        run: |
+          set -e
+          mkdir -p dist
+          APK=$(ls app/build/outputs/apk/debug/*.apk | head -1)
+          test -s "$APK"
+          cp "$APK" dist/Titan-v2.5.49-GOVERNOR-ROUTING-AAU-FULL.apk
+          ls -lh dist/
+          sha256sum dist/Titan-v2.5.49-GOVERNOR-ROUTING-AAU-FULL.apk
+
+      - name: Upload APK artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Titan-v2549-GOVERNOR-ROUTING-AAU-FULL-APK
+          path: dist/Titan-v2.5.49-GOVERNOR-ROUTING-AAU-FULL.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v2.5.49-android-aau
+          name: Titan v2.5.49 GOVERNOR ROUTING AAU FULL APK
+          body: |
+            TITAN TTT v2.5.49 GOVERNOR ROUTING ADAPTIVE PAPER — APK کامل
+            - داده فقط در Internal Storage/**AAU**
+            - پورت **9345** (بدون تداخل با اپ‌های قبلی)
+            - قفل TTT در config باز شد تا موتور بالا بیاید
+            - آیکون گره زمردی ROUTING + Chaquopy + Flask
+            نصب: Uninstall قبلی، نصب این APK، مجوز All files، ۱–۲ دقیقه صبر.
+            لاگ: /storage/emulated/0/AAU/titan_boot.log
+          files: dist/Titan-v2.5.49-GOVERNOR-ROUTING-AAU-FULL.apk
+          make_latest: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload gradle log on failure
+        if: failure()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: gradle-build-log
+          path: /tmp/gradle-build.log
+          if-no-files-found: ignore
